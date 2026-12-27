@@ -1,0 +1,305 @@
+/// `bleed`: see where your coding agent bleeds tokens.
+namespace bleed
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(name: "bleed")
+pub struct Args {
+    @cli.Command(help: "Only count the last N days (0 = everything)", default: "0")
+    days: u64,
+    @cli.Command(short: "o", help: "Where to write the report (default ~/.bleed/report.html)", default: "")
+    out: str,
+    @cli.Command(help: "Print the raw numbers as JSON instead")
+    json: bool,
+    @cli.Command(help: "Don't open the report in a browser")
+    no_open: bool,
+    @cli.Command(positional: true, help: "Transcript folder (default ~/.claude/projects)")
+    dir: Vec<str>,
+}
+
+priv fn find_logs(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => find_logs(path, depth + 1, mut out),
+            _ => { if e.name.ends_with(".jsonl") { out.push(path) } },
+        }
+    }
+}
+
+priv struct Total {
+    sum: Session,
+    leaves: Vec<Leaf>,
+    hot: Vec<(str, Item)>,
+    subs: f64 = 0.0,
+}
+
+priv fn add_leaf(mut leaves: Vec<Leaf>, mut at: Map<str, u64>, path: str, l: Leaf) {
+    let i: u64 = leaves.len()
+    if at.lookup(path) is .Some(k) { i = k } else {
+        leaves.push(Leaf { path: path.clone() })
+        at.insert(path.clone(), i)
+    }
+    leaves[i].tokens += l.tokens
+    leaves[i].output += l.output
+    leaves[i].cost += l.cost
+    leaves[i].count += l.count
+}
+
+priv fn merge(sessions: Vec<Session>) -> Total {
+    let t = Total { sum: Session {}, leaves: [], hot: [] }
+    let at: Map<str, u64> = Map.new()
+    let day_at: Map<str, u64> = Map.new()
+    for s in sessions {
+        t.sum.calls += s.calls
+        t.sum.input += s.input
+        t.sum.read += s.read
+        t.sum.write += s.write
+        t.sum.output += s.output
+        t.sum.cost += s.cost
+        t.sum.cost_new += s.cost_new
+        t.sum.cost_carried += s.cost_carried
+        t.sum.cost_output += s.cost_output
+        t.sum.rebuilds += s.rebuilds
+        t.sum.rebuild_cost += s.rebuild_cost
+        t.sum.rereads += s.rereads
+        t.sum.reread_cost += s.reread_cost
+        t.sum.unpriced += s.unpriced
+        t.sum.bytes += s.bytes
+        if s.peak > t.sum.peak { t.sum.peak = s.peak }
+        if s.sub { t.subs += s.cost }
+        for l in s.leaves {
+            let path = if s.sub { "${s.project}${SEP}Subagents$SEP${l.path}" } else { "${s.project}$SEP${l.path}" }
+            add_leaf(mut t.leaves, mut at, path, l)
+        }
+        for h in s.hot { t.hot.push((s.project.clone(), h.clone())) }
+        for d in s.days {
+            if day_at.lookup(d.date) is .Some(k) { t.sum.days[k].cost += d.cost } else {
+                day_at.insert(d.date.clone(), t.sum.days.len())
+                t.sum.days.push(d.clone())
+            }
+        }
+    }
+    t.hot.sort_by { a, b => by_cost(a.1.cost, b.1.cost) }
+    t.hot.truncate(40)
+    t.sum.days.sort_by { a, b => a.date.cmp(b.date) }
+    t.leaves.sort_by { a, b => by_cost(a.cost, b.cost) }
+    t
+}
+
+priv fn put_num(mut o: std.bytes.Bytes, key: str, x: f64, places: u64) {
+    o.push_str("\"$key\":${std.text.fmt_f64_fixed(x, places)},")
+}
+
+priv fn put_str(mut o: std.bytes.Bytes, key: str, s: str) {
+    o.push_str("\"$key\":")
+    std.json.push_str(mut o, s)
+    o.push_str(",")
+}
+
+/// The report's data. Only names and numbers leave the transcript: no prompt or file text.
+priv fn to_json(t: Total, sessions: Vec<Session>, ms: u64, days: u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(1 << 20)
+    o.push_str("{")
+    put_str(mut o, "version", VERSION)
+    put_num(mut o, "ms", ms.to_f64(), 0)
+    put_num(mut o, "window", days.to_f64(), 0)
+    put_num(mut o, "files", sessions.len().to_f64(), 0)
+    put_num(mut o, "bytes", t.sum.bytes.to_f64(), 0)
+    put_num(mut o, "calls", t.sum.calls.to_f64(), 0)
+    put_num(mut o, "input", t.sum.input.to_f64(), 0)
+    put_num(mut o, "read", t.sum.read.to_f64(), 0)
+    put_num(mut o, "write", t.sum.write.to_f64(), 0)
+    put_num(mut o, "output", t.sum.output.to_f64(), 0)
+    put_num(mut o, "peak", t.sum.peak.to_f64(), 0)
+    put_num(mut o, "cost", t.sum.cost, 6)
+    put_num(mut o, "costNew", t.sum.cost_new, 6)
+    put_num(mut o, "costCarried", t.sum.cost_carried, 6)
+    put_num(mut o, "costOutput", t.sum.cost_output, 6)
+    put_num(mut o, "subagents", t.subs, 6)
+    put_num(mut o, "rebuilds", t.sum.rebuilds.to_f64(), 0)
+    put_num(mut o, "rebuildCost", t.sum.rebuild_cost, 6)
+    put_num(mut o, "rereads", t.sum.rereads.to_f64(), 0)
+    put_num(mut o, "rereadCost", t.sum.reread_cost, 6)
+    put_num(mut o, "unpriced", t.sum.unpriced.to_f64(), 0)
+    o.push_str("\"leaves\":[")
+    let first = true
+    for l in t.leaves {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("[")
+        std.json.push_str(mut o, l.path)
+        o.push_str(",${std.text.fmt_f64_fixed(l.tokens, 0)},${std.text.fmt_f64_fixed(l.output, 0)},${std.text.fmt_f64_fixed(l.cost, 6)},${l.count}]")
+    }
+    o.push_str("],\"hot\":[")
+    first = true
+    for h in t.hot {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("[")
+        std.json.push_str(mut o, h.0)
+        o.push_str(",")
+        std.json.push_str(mut o, h.1.path)
+        o.push_str(",${std.text.fmt_f64_fixed(h.1.size, 0)},${h.1.calls},${std.text.fmt_f64_fixed(h.1.cost, 6)},${std.text.fmt_f64_fixed(h.1.carried, 6)}]")
+    }
+    o.push_str("],\"days\":[")
+    first = true
+    for d in t.sum.days {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("[")
+        std.json.push_str(mut o, d.date)
+        o.push_str(",${std.text.fmt_f64_fixed(d.cost, 4)}]")
+    }
+    o.push_str("],\"sessions\":[")
+    let order: Vec<u64> = []
+    for i in 0..sessions.len() { if !sessions[i].sub && sessions[i].calls > 0 { order.push(i) } }
+    order.sort_by { a, b => by_cost(sessions[a].cost, sessions[b].cost) }
+    first = true
+    for k in 0..order.len() {
+        if k >= 25 { break }
+        let s = sessions[order[k]]
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("[")
+        std.json.push_str(mut o, s.project)
+        o.push_str(",")
+        std.json.push_str(mut o, s.title)
+        o.push_str(",")
+        std.json.push_str(mut o, s.started)
+        o.push_str(",${s.calls},${s.peak},${std.text.fmt_f64_fixed(s.cost, 4)}]")
+    }
+    o.push_str("]}")
+    // Keeps names such as `</script>` from ending the script tag early.
+    let text = o.to_str() ?? "{}"
+    text.replace("<", "\\u003c")
+}
+
+priv fn human(x: f64) -> str {
+    if x >= 1_000_000_000.0 { return "${std.text.fmt_f64_fixed(x / 1_000_000_000.0, 1)}B" }
+    if x >= 1_000_000.0 { return "${std.text.fmt_f64_fixed(x / 1_000_000.0, 1)}M" }
+    if x >= 1_000.0 { return "${std.text.fmt_f64_fixed(x / 1_000.0, 0)}k" }
+    std.text.fmt_f64_fixed(x, 0)
+}
+
+priv fn usd(x: f64) -> str { "$$${std.text.fmt_f64_fixed(x, 2)}" }
+
+priv fn pct(x: f64, of: f64) -> str { if of > 0.0 { "${std.text.fmt_f64_fixed(100.0 * x / of, 0)}%" } else { "0%" } }
+
+priv fn pad(s: str, width: u64, right: bool) -> str {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    let gap = ""
+    while n < width { gap.push(" "); n += 1 }
+    if right { "$gap$s" } else { "$s$gap" }
+}
+
+priv fn summary(t: Total, files: u64, ms: u64) -> str {
+    let red = "\u{1b}[38;5;197m"
+    let dim = "\u{1b}[2m"
+    let bold = "\u{1b}[1m"
+    let off = "\u{1b}[0m"
+    let o = ""
+    let c = t.sum.cost
+    o.push("\n  $red${bold}bleed$off  $dim${std.text.fmt_f64_fixed(t.sum.bytes.to_f64() / 1_000_000_000.0, 2)} GB of transcripts, $files files, $ms ms$off\n\n")
+    o.push("  $bold${usd(c)}$off  at API prices, ${human((t.sum.input + t.sum.read + t.sum.write + t.sum.output).to_f64())} tokens over ${t.sum.calls} calls\n\n")
+
+    let cats: Vec<Leaf> = []
+    let at: Map<str, u64> = Map.new()
+    for l in t.leaves {
+        let parts = l.path.split(SEP)
+        let name = if parts.len() > 2 && parts[1] == "Subagents" { parts[2].clone() } else if parts.len() > 1 { parts[1].clone() } else { l.path.clone() }
+        add_leaf(mut cats, mut at, name, l)
+    }
+    cats.sort_by { a, b => by_cost(a.cost, b.cost) }
+    for i in 0..cats.len() {
+        if i >= 10 || cats[i].cost <= 0.0 { break }
+        let k = cats[i]
+        let bar = ""
+        let n = (32.0 * k.cost / cats[0].cost).to_u64()
+        for _ in 0..n + 1 { bar.push("█") }
+        o.push("  ${pad(k.path, 26, false)}${pad(usd(k.cost), 10, true)}  ${pad(pct(k.cost, c), 4, true)}  $red$bar$off\n")
+    }
+    o.push("\n  $bold${pct(t.sum.cost_carried, c)}$off of spend re-sent things already in the context window\n")
+    if t.sum.rebuilds > 0 { o.push("  $bold${usd(t.sum.rebuild_cost)}$off went on ${t.sum.rebuilds} cache rebuilds\n") }
+    if t.sum.rereads > 0 { o.push("  $bold${usd(t.sum.reread_cost)}$off went on ${t.sum.rereads} re-reads of unchanged files\n") }
+    if t.hot.len() > 0 {
+        let h = t.hot[0].1
+        o.push("  $bold${usd(h.cost)}$off for one item: ${h.path.replace(SEP, " › ")} (${human(h.size)} tokens, carried through ${h.calls} calls)\n")
+    }
+    if t.sum.unpriced > 0 { o.push("  $dim${t.sum.unpriced} calls used models without a known price and count as $$0$off\n") }
+    o
+}
+
+priv fn cutoff(days: u64) -> str needs { std.sys.Clock } {
+    if days == 0 { return "" }
+    let today = std.time.wall_ns() / 86_400_000_000_000
+    let d = std.time.civil_from_days(today - days.to_i64() + 1)
+    "$d"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        let home = std.sys.Env.var("HOME") ?? "."
+        let base = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
+        let dir = if args.dir.len() > 0 { args.dir[0].clone() } else { std.path.join(base, "projects") }
+        let start = std.perf.now_ns()
+        let files: Vec<str> = []
+        find_logs(dir, 0, mut files)
+        if files.len() == 0 {
+            std.sys.Stdio.eprintln("bleed: no transcripts in $dir")
+            return 1
+        }
+        // Biggest first, so no thread is left alone with a huge file at the end.
+        let sized: Vec<(u64, str)> = []
+        for f in files {
+            let n = if (try std.sys.Fs.stat(f)).ok() is .Some(st) { st.len } else { 0 }
+            if n > 0 { sized.push((n, f.clone())) }
+        }
+        sized.sort_by { a, b => b.0.cmp(a.0) }
+        let since = cutoff(args.days)
+        let sessions = provide { std.tasks.PoolTasks } { load_all(sized, since) }
+        let t = merge(sessions)
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        let data = to_json(t, sessions, ms, args.days)
+        if args.json {
+            std.sys.Stdio.write_out("$data\n")?
+            return 0
+        }
+        std.sys.Stdio.write_out(summary(t, sessions.len(), ms))?
+        let out = if args.out.is_empty() { std.path.join(home, ".bleed/report.html") } else { args.out.clone() }
+        if args.out.is_empty() { std.sys.Fs.make_dir_all(std.path.join(home, ".bleed"))? }
+        std.sys.write_text(out, TEMPLATE.replace("__BLEED_DATA__", data))?
+        std.sys.Stdio.write_out("\n  flamegraph: $out\n\n")?
+        if !args.no_open {
+            let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+            let cmd = std.sys.command(opener)
+            std.sys.arg(mut cmd, out)
+            let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bleed: can't read or write $path"); 1 },
+        u => cli.report(u),
+    }
+}
+
+priv fn load_all(files: Vec<(u64, str)>, since: str) -> Vec<Session> needs { std.tasks.Tasks, std.sys.Fs } {
+    std.tasks.par_map_dynamic(files, 1) { f => load(f.1, since) }
+}
+
+/// Maps one transcript and replays it. An unreadable file counts as empty.
+priv fn load(path: str, since: str) -> Session needs { std.sys.Fs } {
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let s = replay(map.view_of(), path.contains("/subagents/"), since)
+        let _ = try std.ReadMap.close(move map)
+        s
+    } catch {
+        _ => Session {},
+    }
+}
