@@ -1,0 +1,45 @@
+/// USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing (2026-12-27).
+namespace bleed
+
+@derive(Copy)
+pub struct Price {
+    pub input: f64,
+    pub read: f64,
+    pub output: f64,
+    pub known: bool,
+}
+
+priv fn rate(input: f64, read: f64, output: f64) -> Price { Price { input, read, output, known: true } }
+
+/// `anthropic/claude-opus-5-6` and `claude-opus-5-6` are the same model to us.
+pub fn bare_model(model: str) -> str {
+    let parts = model.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+/// The rate card of `model` for a prompt of `ctx` tokens. Longer names go first: `opus-5` is a
+/// prefix of `opus-5-6`.
+pub fn price_of(model: str, ctx: u64) -> Price {
+    let m = bare_model(model)
+    if m.starts_with("claude-fable-5-2") || m.starts_with("claude-mythos-5-2") { return rate(8.0, 0.2, 40.0) }
+    if m.starts_with("claude-fable-5-1") || m.starts_with("claude-mythos-5-1") { return rate(10.0, 0.25, 50.0) }
+    if m.starts_with("claude-fable-5") || m.starts_with("claude-mythos-5") { return rate(10.0, 1.0, 50.0) }
+    if m.starts_with("claude-opus-5-6") || m.starts_with("claude-opus-5-5") { return rate(4.0, 0.2, 20.0) }
+    if m.starts_with("claude-opus-5") || m.starts_with("claude-opus-4-8") || m.starts_with("claude-opus-4-7")
+        || m.starts_with("claude-opus-4-6") || m.starts_with("claude-opus-4-5") { return rate(5.0, 0.5, 25.0) }
+    if m.starts_with("claude-opus-4") { return rate(15.0, 1.5, 75.0) }
+    if m.starts_with("claude-sonnet-5-6") || m.starts_with("claude-sonnet-5-5") { return rate(2.0, 0.1, 10.0) }
+    if m.starts_with("claude-sonnet-5") { return rate(2.0, 0.2, 10.0) }
+    if m.starts_with("claude-sonnet-4") { return rate(3.0, 0.3, 15.0) }
+    if m.starts_with("claude-haiku-5-5") {
+        return if ctx > 100_000 { rate(0.5, 0.05, 2.5) } else { rate(0.1, 0.01, 0.5) }
+    }
+    if m.starts_with("claude-haiku-4-5") { return rate(1.0, 0.1, 5.0) }
+    Price { input: 0.0, read: 0.0, output: 0.0, known: false }
+}
+
+/// Biggest first.
+pub fn by_cost(a: f64, b: f64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}

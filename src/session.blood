@@ -1,0 +1,471 @@
+/// Replays one Claude Code transcript and works out what every item in the context window cost.
+///
+/// The API reports exact token counts per call, so the growth of the prompt between two calls is
+/// exactly what the items added in between weigh. Items added together split that growth by size.
+/// Each item is then charged its share of every later call that carried it.
+namespace bleed
+
+/// Separates the levels of a flame path.
+pub const SEP: str = "\u{1f}"
+priv const BYTES_PER_TOKEN: f64 = 3.5
+priv const IMAGE_BYTES: u64 = 5250
+
+/// Something in the context window: a tool result, a message, a past reply.
+pub struct Item {
+    pub path: str,
+    pub live: f64 = 0.0,
+    pub size: f64 = 0.0,
+    pub tokens: f64 = 0.0,
+    pub cost: f64 = 0.0,
+    pub carried: f64 = 0.0,
+    pub calls: u64 = 0,
+    pub reread: bool = false,
+    pub system: bool = false,
+}
+
+priv struct Pending { path: str, bytes: u64, reread: bool }
+priv struct Block { kind: str, name: str, bytes: u64 }
+priv struct Tool { path: str, key: str }
+
+/// One row of the flamegraph.
+pub struct Leaf {
+    pub path: str,
+    pub tokens: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cost: f64 = 0.0,
+    pub count: u64 = 0,
+}
+
+pub struct Day { pub date: str, pub cost: f64 }
+
+pub struct Session {
+    pub project: str = "",
+    pub title: str = "",
+    pub sub: bool = false,
+    pub started: str = "",
+    pub calls: u64 = 0,
+    pub input: u64 = 0,
+    pub read: u64 = 0,
+    pub write: u64 = 0,
+    pub output: u64 = 0,
+    pub peak: u64 = 0,
+    pub cost: f64 = 0.0,
+    pub cost_new: f64 = 0.0,
+    pub cost_carried: f64 = 0.0,
+    pub cost_output: f64 = 0.0,
+    pub rebuilds: u64 = 0,
+    pub rebuild_cost: f64 = 0.0,
+    pub rereads: u64 = 0,
+    pub reread_cost: f64 = 0.0,
+    pub unpriced: u64 = 0,
+    pub bytes: u64 = 0,
+    pub leaves: Vec<Leaf> = [],
+    pub hot: Vec<Item> = [],
+    pub days: Vec<Day> = [],
+}
+
+/// The API call being assembled: Claude Code logs one line per content block, repeating the id.
+priv struct Call {
+    id: str = "",
+    model: str = "",
+    date: str = "",
+    input: u64 = 0,
+    read: u64 = 0,
+    write5: u64 = 0,
+    write60: u64 = 0,
+    output: u64 = 0,
+    blocks: Vec<Block> = [],
+    added: Vec<Pending> = [],
+}
+
+priv struct Replay {
+    out: Session,
+    since: str,
+    cwd: str = "",
+    call: Call,
+    items: Vec<Item> = [],
+    pending: Vec<Pending> = [],
+    tools: Map<str, Tool>,
+    seen: Map<str, u64>,
+    edits: Map<str, u64>,
+    leaf_at: Map<str, u64>,
+    day_at: Map<str, u64>,
+}
+
+priv fn leaf(mut r: Replay, path: str) -> u64 {
+    if r.leaf_at.lookup(path) is .Some(i) { return i }
+    let i = r.out.leaves.len()
+    r.out.leaves.push(Leaf { path: path.clone() })
+    r.leaf_at.insert(path.clone(), i)
+    i
+}
+
+/// Shortens absolute paths to the project, then to the last few folders.
+priv fn short_path(p: str, cwd: str) -> str {
+    if !cwd.is_empty() && p.len() > cwd.len() + 1 && p.starts_with(cwd) { return p[cwd.len() + 1..].clone() }
+    let parts = p.split("/")
+    let n = parts.len()
+    if n <= 4 { return p.clone() }
+    "…/${parts[n - 3]}/${parts[n - 2]}/${parts[n - 1]}"
+}
+
+/// `cd x && FOO=1 git status -s` is filed under `git status`.
+priv fn shell_label(cmd: str) -> str {
+    let words: Vec<str> = []
+    let skip_cd = false
+    for w in cmd.replace("\n", " ").split(" ") {
+        if w.is_empty() { continue }
+        if words.len() == 0 {
+            if skip_cd {
+                if w == "&&" || w == ";" || w.ends_with(";") { skip_cd = false }
+                continue
+            }
+            if w == "cd" { skip_cd = true; continue }
+            if w.contains("=") || w.starts_with("#") || w.starts_with("(") { continue }
+        }
+        words.push(w.clone())
+        if words.len() == 2 { break }
+    }
+    if words.len() == 0 { return "shell" }
+    let parts = words[0].split("/")
+    let head = parts[parts.len() - 1].clone()
+    let multi: Vec<str> = ["git", "npm", "pnpm", "yarn", "bun", "cargo", "go", "docker", "kubectl", "gh", "make", "uv", "blood", "pip", "terraform"]
+    if words.len() == 2 && multi.contains(head) && !words[1].starts_with("-") { return "$head ${words[1]}" }
+    head
+}
+
+priv fn host_of(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() >= 3 { parts[2].clone() } else { url.clone() }
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str { (try c.str_or(key, "")).ok() ?? "" }
+
+/// Files a tool call: where its result goes in the graph, and what counts as reading it again.
+priv fn file_tool(mut r: Replay, name: str, input: std.json.Cursor) -> Tool {
+    let key = ""
+    let path = if name == "Read" || name == "NotebookRead" {
+        let p = text_of(input, "file_path")
+        let version = r.edits.lookup(p) ?? 0
+        let from = (try input.u64_or("offset", 0)).ok() ?? 0
+        let count = (try input.u64_or("limit", 0)).ok() ?? 0
+        key = "$p|$version|$from|$count"
+        "Files read$SEP${short_path(p, r.cwd)}"
+    } else if name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit" {
+        let p = text_of(input, "file_path")
+        r.edits.insert(p.clone(), (r.edits.lookup(p) ?? 0) + 1)
+        "Edit results$SEP${short_path(p, r.cwd)}"
+    } else if name == "Bash" || name == "BashOutput" {
+        "Shell output$SEP${shell_label(text_of(input, "command"))}"
+    } else if name == "Grep" || name == "Glob" || name == "LS" || name == "ToolSearch" || name == "LSP" {
+        "Search$SEP$name"
+    } else if name == "WebFetch" {
+        "Web$SEP${host_of(text_of(input, "url"))}"
+    } else if name == "WebSearch" {
+        "Web${SEP}web search"
+    } else if name == "Agent" || name == "Task" {
+        "Subagent reports$SEP${text_of(input, "description")}"
+    } else if name == "Skill" {
+        "Skills$SEP${text_of(input, "skill")}"
+    } else if name.starts_with("mcp__") {
+        let parts = name.split("__")
+        if parts.len() >= 3 { "MCP tools$SEP${parts[1]}$SEP${parts[2]}" } else { "MCP tools$SEP$name" }
+    } else {
+        "Other tools$SEP$name"
+    }
+    Tool { path, key }
+}
+
+/// Closes the current call: weighs what it added, then bills everything the prompt carried.
+priv fn settle(mut r: Replay) {
+    if r.call.id.is_empty() { return }
+    let call = std.mem.replace(mut r.call, Call {})
+    let write = call.write5 + call.write60
+    let ctx_n = call.input + call.read + write
+    if ctx_n == 0 { return }
+    let ctx = ctx_n.to_f64()
+    let live: f64 = 0.0
+    for it in r.items { live += it.live }
+    let est: f64 = 0.0
+    for p in call.added { est += p.bytes.to_f64() / BYTES_PER_TOKEN }
+    let first = live == 0.0
+    let grown = ctx - live
+    let old_live = live
+    let fresh: f64 = 0.0
+    if grown > 0.0 {
+        // Growth the log can't explain is prompt the client added: system text and tool schemas.
+        let room = if first { est } else { est * 1.8 }
+        let explained = if grown < room { grown } else { room }
+        let unlogged = grown - explained
+        for p in call.added {
+            let size = if est > 0.0 { explained * (p.bytes.to_f64() / BYTES_PER_TOKEN) / est } else { 0.0 }
+            if p.reread { r.out.rereads += 1 }
+            r.items.push(Item { path: p.path.clone(), live: size, size, reread: p.reread })
+        }
+        if unlogged > 0.5 {
+            let label = if first { "at startup" } else { "added mid-session" }
+            r.items.push(Item { path: "System prompt & tools$SEP$label", live: unlogged, size: unlogged, system: true })
+        }
+        fresh = grown
+    } else {
+        // The prompt shrank without a compaction marker: old results were cleared. Scale to fit.
+        for p in call.added {
+            let size = p.bytes.to_f64() / BYTES_PER_TOKEN
+            r.items.push(Item { path: p.path.clone(), live: size, size, reread: p.reread })
+        }
+        let k = ctx / (live + est)
+        for it in mut r.items { it.live = it.live * k }
+        old_live = live * k
+        fresh = est * k
+    }
+
+    if !r.since.is_empty() && call.date.cmp(r.since) is .Less { return remember(mut r, call) }
+
+    let price = price_of(call.model, ctx_n)
+    if !price.known { r.out.unpriced += 1 }
+    let uncached = (call.input + write).to_f64()
+    let uncached_cost = (call.input.to_f64() * price.input + call.write5.to_f64() * price.input * 1.25
+        + call.write60.to_f64() * price.input * 2.0) / 1_000_000.0
+    let cost_in = uncached_cost + call.read.to_f64() * price.read / 1_000_000.0
+    let rate = if uncached > 0.0 { uncached_cost / uncached } else { 0.0 }
+    let billed_new = if fresh < uncached { fresh } else { uncached }
+    let new_cost = if old_live > 0.0 { billed_new * rate } else { cost_in }
+    let old_cost = cost_in - new_cost
+
+    // Tokens the cache should have held but that were written again at full price.
+    let rewritten = uncached - billed_new
+    if old_live > 0.0 && rewritten > 4000.0 {
+        r.out.rebuilds += 1
+        r.out.rebuild_cost += rewritten * (rate - price.read / 1_000_000.0)
+    }
+
+    for it in mut r.items {
+        if it.live <= 0.0 { continue }
+        let is_new = it.calls == 0
+        let share = if is_new { if fresh > 0.0 { new_cost * it.live / fresh } else { 0.0 } } else { if old_live > 0.0 { old_cost * it.live / old_live } else { 0.0 } }
+        it.calls += 1
+        it.tokens += it.live
+        it.cost += share
+        if !is_new { it.carried += share }
+    }
+
+    let out_cost = call.output.to_f64() * price.output / 1_000_000.0
+    let weight: f64 = 0.0
+    for b in call.blocks { weight += b.bytes.to_f64() + 1.0 }
+    for b in call.blocks {
+        let part = (b.bytes.to_f64() + 1.0) / weight
+        let path = if b.name.is_empty() { "Claude writing$SEP${b.kind}" } else { "Claude writing$SEP${b.kind}$SEP${b.name}" }
+        let i = leaf(mut r, path)
+        r.out.leaves[i].output += call.output.to_f64() * part
+        r.out.leaves[i].cost += out_cost * part
+        r.out.leaves[i].count += 1
+    }
+
+    let total = cost_in + out_cost
+    r.out.calls += 1
+    r.out.input += call.input
+    r.out.read += call.read
+    r.out.write += write
+    r.out.output += call.output
+    if ctx_n > r.out.peak { r.out.peak = ctx_n }
+    r.out.cost += total
+    r.out.cost_new += new_cost
+    r.out.cost_carried += old_cost
+    r.out.cost_output += out_cost
+    if r.day_at.lookup(call.date) is .Some(i) {
+        r.out.days[i].cost += total
+    } else {
+        r.day_at.insert(call.date.clone(), r.out.days.len())
+        r.out.days.push(Day { date: call.date.clone(), cost: total })
+    }
+    remember(mut r, call)
+}
+
+/// What Claude wrote is part of the next prompt.
+priv fn remember(mut r: Replay, call: Call) {
+    for b in call.blocks {
+        if b.bytes == 0 { continue }
+        r.pending.push(Pending { path: "Claude's earlier replies$SEP${b.kind}", bytes: b.bytes, reread: false })
+    }
+}
+
+/// Compaction drops everything but the system prompt.
+priv fn compact(mut r: Replay) {
+    settle(mut r)
+    for it in mut r.items {
+        if !it.system { it.live = 0.0 }
+    }
+    r.pending.clear()
+    r.seen.clear()
+}
+
+priv fn on_assistant(mut r: Replay, msg: std.json.Cursor, date: str) fails { std.json.Bad } {
+    let id = msg.str_or("id", "")?
+    let .Some(usage) = msg.opt_field("usage")? else { return }
+    if id != r.call.id {
+        settle(mut r)
+        let added = std.mem.replace(mut r.pending, [])
+        r.call = Call { id, model: msg.str_or("model", "")?, date: date.clone(), added }
+    }
+    r.call.input = usage.u64_or("input_tokens", 0)?
+    r.call.read = usage.u64_or("cache_read_input_tokens", 0)?
+    let write = usage.u64_or("cache_creation_input_tokens", 0)?
+    let hour: u64 = 0
+    if usage.opt_field("cache_creation")? is .Some(cc) { hour = cc.u64_or("ephemeral_1h_input_tokens", 0)? }
+    if hour > write { hour = write }
+    r.call.write60 = hour
+    r.call.write5 = write - hour
+    // Streaming logs partial counts first; the largest is the final one.
+    let out = usage.u64_or("output_tokens", 0)?
+    if out > r.call.output { r.call.output = out }
+
+    let content = msg.field("content")?
+    if content.kind()? != .Array { return }
+    while content.next_elem()? is .Some(b) {
+        let kind = b.str_or("type", "")?
+        if kind == "tool_use" {
+            let name = b.str_or("name", "?")?
+            let input = b.field("input")?
+            let bytes = input.raw()?.len() + 40
+            let tool = file_tool(mut r, name, input)
+            r.tools.insert(b.str_or("id", "")?, tool)
+            r.call.blocks.push(Block { kind: "tool calls", name, bytes })
+        } else if kind == "thinking" {
+            let seen = b.opt_str_raw("thinking")?
+            let sig = b.opt_str_raw("signature")?
+            let a: u64 = if seen is .Some(t) { t.len() } else { 0 }
+            let s: u64 = if sig is .Some(t) { t.len() } else { 0 }
+            r.call.blocks.push(Block { kind: "thinking", name: "", bytes: if a > s { a } else { s } })
+        } else if kind == "text" {
+            let t = b.opt_str_raw("text")?
+            r.call.blocks.push(Block { kind: "text", name: "", bytes: if t is .Some(x) { x.len() } else { 0 } })
+        }
+    }
+}
+
+/// Bytes the model sees in a tool result. Images are billed by size, not by their base64.
+priv fn content_bytes(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if c.kind()? != .Array { return c.raw()?.len() }
+    let n: u64 = 0
+    let it = c
+    while it.next_elem()? is .Some(b) {
+        if b.kind()? is .Object {
+            let kind = b.str_or("type", "")?
+            n += if kind == "image" { IMAGE_BYTES } else { b.raw()?.len() }
+        }
+    }
+    n
+}
+
+priv fn on_user(mut r: Replay, msg: std.json.Cursor, meta: bool) fails { std.json.Bad } {
+    let own = if meta { "Reminders & attachments${SEP}injected text" } else { "Your messages" }
+    let content = msg.field("content")?
+    if content.kind()? != .Array {
+        r.pending.push(Pending { path: own, bytes: content.raw()?.len(), reread: false })
+        return
+    }
+    while content.next_elem()? is .Some(b) {
+        let kind = b.str_or("type", "")?
+        if kind == "tool_result" {
+            let id = b.str_or("tool_use_id", "")?
+            let bytes: u64 = if b.opt_field("content")? is .Some(c) { content_bytes(c)? } else { 0 }
+            let path = "Other tools${SEP}unknown"
+            let again = false
+            if r.tools.get_view(id) is .Some(t) {
+                path = t.path.clone()
+                if !t.key.is_empty() {
+                    again = r.seen.contains(t.key)
+                    r.seen.insert(t.key.clone(), 1)
+                }
+            }
+            r.pending.push(Pending { path, bytes, reread: again })
+        } else {
+            let bytes = if kind == "image" { IMAGE_BYTES } else { b.raw()?.len() }
+            r.pending.push(Pending { path: own.clone(), bytes, reread: false })
+        }
+    }
+}
+
+priv fn on_line(mut r: Replay, line: [u8]) fails { std.json.Bad } {
+    let top = std.json.Cursor.new(line)
+    let kind = ""
+    let date = ""
+    let meta = false
+    let summary = false
+    let boundary = false
+    let msg: Option<std.json.Cursor> = .None
+    let att: Option<std.json.Cursor> = .None
+    while top.next_field()? is .Some(f) {
+        if f.key_eq("type") { kind = f.value.as_str()? }
+        else if f.key_eq("message") { msg = .Some(f.value) }
+        else if f.key_eq("attachment") { att = .Some(f.value) }
+        else if f.key_eq("timestamp") {
+            if f.value.kind()? is .Str {
+                let ts = f.value.as_str()?
+                if ts.len() >= 10 { date = ts[0..10].clone() }
+            }
+        }
+        else if f.key_eq("isMeta") { meta = (try f.value.as_bool()).ok() ?? false }
+        else if f.key_eq("isCompactSummary") { summary = (try f.value.as_bool()).ok() ?? false }
+        else if f.key_eq("subtype") { boundary = f.value.kind()? is .Str && f.value.as_str()? == "compact_boundary" }
+        else if f.key_eq("aiTitle") || f.key_eq("customTitle") { if f.value.kind()? is .Str { r.out.title = f.value.as_str()? } }
+        else if f.key_eq("cwd") && r.cwd.is_empty() { if f.value.kind()? is .Str { r.cwd = f.value.as_str()? } }
+    }
+    if r.out.started.is_empty() && !date.is_empty() { r.out.started = date.clone() }
+    if kind == "system" {
+        if boundary { compact(mut r) }
+    } else if kind == "assistant" {
+        if msg is .Some(m) { on_assistant(mut r, m, date)? }
+    } else if kind == "user" {
+        if msg is .Some(m) {
+            if summary { r.pending.push(Pending { path: "Compaction summary", bytes: m.raw()?.len(), reread: false }) }
+            else { on_user(mut r, m, meta)? }
+        }
+    } else if kind == "attachment" {
+        if att is .Some(a) {
+            let n = a.raw()?.len()
+            r.pending.push(Pending { path: "Reminders & attachments$SEP${a.str_or("type", "other")?}", bytes: if n > 40_000 { 40_000 } else { n }, reread: false })
+        }
+    }
+}
+
+/// Replays a whole transcript. Lines that don't parse are skipped: the last one may be half written.
+pub fn replay(data: [u8], sub: bool, since: str) -> Session {
+    let r = Replay {
+        out: Session { sub, bytes: data.len() },
+        since: since.clone(),
+        call: Call {},
+        tools: Map.new(),
+        seen: Map.new(),
+        edits: Map.new(),
+        leaf_at: Map.new(),
+        day_at: Map.new(),
+    }
+    let at: u64 = 0
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        if nl > at + 1 { let _ = try on_line(mut r, data[at..nl]) }
+        at = nl + 1
+    }
+    settle(mut r)
+
+    let parts = r.cwd.split("/")
+    r.out.project = if parts.len() > 0 && !parts[parts.len() - 1].is_empty() { parts[parts.len() - 1].clone() } else { "unknown" }
+    let items = std.mem.replace(mut r.items, [])
+    for it in items {
+        if it.calls == 0 { continue }
+        let i = leaf(mut r, it.path)
+        r.out.leaves[i].tokens += it.tokens
+        r.out.leaves[i].cost += it.cost
+        r.out.leaves[i].count += 1
+        if it.reread { r.out.reread_cost += it.cost }
+    }
+    items.sort_by { a, b => by_cost(a.cost, b.cost) }
+    for it in items {
+        if r.out.hot.len() >= 12 { break }
+        if it.system || it.calls == 0 { continue }
+        r.out.hot.push(it.clone())
+    }
+    let done = std.mem.replace(mut r.out, Session {})
+    done
+}

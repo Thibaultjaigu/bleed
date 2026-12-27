@@ -1,0 +1,5 @@
+Package {
+    name: "bleed"
+    version: "0.1.0"
+    entry: "bleed.main"
+}
