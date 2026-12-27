@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/Thibaultjaigu/bleed/main/install.sh
 bleed
 ```
 
-macOS (Apple silicon) and Linux (x86-64 with AVX2).
+The prebuilt binary is for macOS on Apple silicon. On Linux, [build it](#build-it) for now.
 
 ## Why
 

@@ -3,7 +3,6 @@
 set -eu
 case "$(uname -sm)" in
   "Darwin arm64") name=bleed-macos-arm64 ;;
-  "Linux x86_64") name=bleed-linux-x86_64 ;;
   *) echo "bleed: no prebuilt binary for $(uname -sm). See 'Build it' in the README." >&2; exit 1 ;;
 esac
 dir="${BLEED_BIN:-$HOME/.local/bin}"
