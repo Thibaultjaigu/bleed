@@ -1,5 +1,7 @@
 # bleed
 
+[![BloodPkg](https://bloodpkg.org/badge/thibaultjaigu/bleed.svg)](https://bloodpkg.org/pkg/thibaultjaigu/bleed/)
+
 **See where your coding agent bleeds tokens.**
 
 One command reads your Claude Code transcripts and opens a flamegraph of what every file, command and tool really cost you. It runs offline, needs no API key, and is one 1.2 MB file written in [Blood](https://blood-lang.org).
